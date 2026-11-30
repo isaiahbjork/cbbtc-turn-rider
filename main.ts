@@ -30,7 +30,9 @@ await runBars({
     const heldQ = held === undefined ? 0n : held.qty;
     const heldUsd = Number(state.value(SYMBOL, heldQ)) / toUsd;
     const avgCost = held === undefined || heldUsd <= 0 ? 0 : (Number(held.cost) / toUsd / heldUsd) * close;
-    const a = rider.step(close, depthUsd, Number(state.equity) / toUsd, Number(state.cash) / toUsd, heldUsd, avgCost);
+    // bars since the window opened, from the bar's own close time (a missing minute still counts)
+    const minute = Math.round((bar.t - state.hello.first_close_ms) / 60_000);
+    const a = rider.step(close, depthUsd, Number(state.equity) / toUsd, Number(state.cash) / toUsd, heldUsd, avgCost, minute);
     const orders: OrderInput[] = [];
     if (a.kind === 'buy') {
       let units = BigInt(Math.floor(a.usd * toUsd));

@@ -2,6 +2,7 @@
 // research replay. It sees one close per bar (and the pool depth at that close) and says what to do.
 //
 // Three parts:
+//   0. (see README) An early full-size ride when the day has not opened down, stopped and trailed.
 //   1. A seed trade: a tiny buy on the first bar, sold a few bars later, so the 1-trade bar is met
 //      whatever the day does.
 //   2. Full-size entries on rare setups only:
@@ -36,10 +37,24 @@ export interface Params {
   maxSliceDepthFrac: number; // a slice never spends more than this share of the close depth
   trendOn: boolean;
   dipOn: boolean;
+  dipStep: number; // after each losing exit the flush must be this much deeper (share of dip)
+  lowAge: number; // the low must be at least this many bars old (the turn has held)
+  trendRet: number; // the trend setup also needs this rise over trendLook bars
+  trendLook: number;
+  rideOn: boolean; // early ride: the day confirms up within rideBars of the start
+  rideBars: number;
+  rideUp: number; // close this far over the first close, and over the fast EMA
+  rideStop: number;
+  rideArm: number;
+  rideTrail: number;
+  endSlices: number; // a position still held near the end is sold over this many bars
+  windowBars: number;
+  maxLosses: number; // no new entry after this many losing trades
+  rideLossCounts: boolean; // a stopped ride counts as a loss (deeper dips, the loss halt)
 }
 
 export const DEFAULTS: Params = {
-  dip: 0.018,
+  dip: 0.015,
   bounce: 0.004,
   highBars: 360,
   lowBars: 45,
@@ -48,17 +63,31 @@ export const DEFAULTS: Params = {
   slowSpan: 300,
   breakBars: 180,
   trendMinBars: 240,
-  stop: 0.012,
-  arm: 0.006,
-  trail: 0.006,
+  stop: 0.025,
+  arm: 0.012,
+  trail: 0.012,
   trendStop: 0.009,
   trendTrail: 0.007,
   maxEntries: 3,
   cooldown: 30,
-  slices: 3,
+  slices: 5,
   maxSliceDepthFrac: 0.0009,
-  trendOn: true,
+  trendOn: false, // a later-day trend leg lost money in the mock race, so it stays off
   dipOn: true,
+  dipStep: 2,
+  lowAge: 8,
+  trendRet: 0,
+  trendLook: 360,
+  rideOn: true,
+  rideBars: 360,
+  rideUp: 0,
+  rideStop: 0.02,
+  rideArm: 0.01,
+  rideTrail: 0.02,
+  endSlices: 8,
+  windowBars: 1440,
+  maxLosses: 2,
+  rideLossCounts: true,
 };
 
 /** What the bot should send on this bar. */
@@ -77,7 +106,9 @@ export class TurnRider {
   fast: number | null = null;
   slow: number | null = null;
   mode: 'flat' | 'entering' | 'long' | 'exiting' = 'flat';
-  setup: 'dip' | 'trend' | null = null;
+  setup: 'dip' | 'trend' | 'ride' | null = null;
+  first = 0; // the window's first close
+  rode = false;
   entries = 0;
   slicesLeft = 0;
   exitSlicesLeft = 0;
@@ -86,6 +117,7 @@ export class TurnRider {
   lastExitBar = -1_000_000;
   seedBought = -1;
   seedSold = false;
+  losses = 0; // full-size trades that exited under their average entry
 
   constructor(p: Partial<Params> = {}) {
     this.p = { ...DEFAULTS, ...p };
@@ -102,10 +134,12 @@ export class TurnRider {
     return m;
   }
 
-  private minOf(n: number): number {
+  /** The lowest close of the last n bars, and how many bars ago it was (the latest one when tied). */
+  private minOf(n: number): [number, number] {
     let m = Infinity;
-    for (let i = Math.max(0, this.closes.length - n); i < this.closes.length; i++) if (this.closes[i] < m) m = this.closes[i];
-    return m;
+    let at = 0;
+    for (let i = Math.max(0, this.closes.length - n); i < this.closes.length; i++) if (this.closes[i] <= m) { m = this.closes[i]; at = i; }
+    return [m, this.closes.length - 1 - at];
   }
 
   /**
@@ -113,15 +147,17 @@ export class TurnRider {
    * cashUsd: cash; heldUsd: the position at this close (0 when flat); entryUsdPerUnit: the position's
    * average cost per unit of price (cost / qty in price terms), or 0.
    */
-  step(close: number, depthUsd: number, equityUsd: number, cashUsd: number, heldUsd: number, avgCostPrice: number): Action {
+  step(close: number, depthUsd: number, equityUsd: number, cashUsd: number, heldUsd: number, avgCostPrice: number, minute = -1): Action {
     this.bar++;
+    const m = minute >= 0 ? minute : this.bar; // bars since the window opened
     const prev = this.closes.length > 0 ? this.closes[this.closes.length - 1] : close;
+    if (this.first === 0) this.first = close;
     this.closes.push(close);
     if (this.closes.length > 2000) this.closes.shift();
     this.fast = this.ema(this.fast, close, this.p.fastSpan);
     this.slow = this.ema(this.slow, close, this.p.slowSpan);
     const p = this.p;
-    const sliceCap = Math.max(1.5, p.maxSliceDepthFrac * depthUsd * 1000 / 1000);
+    const sliceCap = Math.max(1.5, p.maxSliceDepthFrac * depthUsd);
 
     // 1. Seed trade.
     if (this.seedBought < 0 && this.mode === 'flat') {
@@ -138,16 +174,29 @@ export class TurnRider {
     if (held && avgCostPrice > 0) this.avgEntry = avgCostPrice;
     if (held && close > this.peak) this.peak = close;
 
+    // The end of the window: sell what is held over the last bars rather than at the final close.
+    const endAt = p.windowBars - 1 - p.endSlices; // the last batch's orders are refused
+    if (m >= endAt) {
+      if (held && m < p.windowBars - 1) {
+        const left = p.windowBars - 1 - m;
+        return { kind: 'sell', frac: 1 / left, tag: 'z', urgent: left <= 1 };
+      }
+      return { kind: 'none' };
+    }
+
     // Exits while long (or still entering).
+    const stopOf = this.setup === 'trend' ? p.trendStop : this.setup === 'ride' ? p.rideStop : p.stop;
     if (held && (this.mode === 'long' || this.mode === 'entering')) {
-      const stop = this.setup === 'trend' ? p.trendStop : p.stop;
-      const trail = this.setup === 'trend' ? p.trendTrail : p.trail;
-      if (close <= this.avgEntry * (1 - stop)) {
+      const trail = this.setup === 'trend' ? p.trendTrail : this.setup === 'ride' ? p.rideTrail : p.trail;
+      const arm = this.setup === 'ride' ? p.rideArm : p.arm;
+      if (close <= this.avgEntry * (1 - stopOf)) {
         this.mode = 'exiting';
         this.exitSlicesLeft = 1;
-      } else if (this.peak >= this.avgEntry * (1 + p.arm) && close <= this.peak * (1 - trail)) {
+        if (this.setup !== 'ride' || p.rideLossCounts) this.losses++;
+      } else if (this.peak >= this.avgEntry * (1 + arm) && close <= this.peak * (1 - trail)) {
         this.mode = 'exiting';
         this.exitSlicesLeft = 2;
+        if (close < this.avgEntry && (this.setup !== 'ride' || p.rideLossCounts)) this.losses++;
       }
     }
     if (this.mode === 'exiting') {
@@ -157,7 +206,7 @@ export class TurnRider {
         this.lastExitBar = this.bar;
         return heldUsd > 0 ? { kind: 'sell', frac: 1, tag: 'x', urgent: true } : { kind: 'none' };
       }
-      const urgent = this.exitSlicesLeft <= 1 || close <= this.avgEntry * (1 - (this.setup === 'trend' ? p.trendStop : p.stop));
+      const urgent = this.exitSlicesLeft <= 1 || close <= this.avgEntry * (1 - stopOf);
       const frac = urgent ? 1 : 1 / this.exitSlicesLeft;
       this.exitSlicesLeft = Math.max(1, this.exitSlicesLeft - 1);
       return { kind: 'sell', frac, tag: 'x', urgent };
@@ -183,19 +232,25 @@ export class TurnRider {
     }
 
     // Flat: look for a setup.
-    if (this.entries >= p.maxEntries || this.bar - this.lastExitBar < p.cooldown) return { kind: 'none' };
+    if (this.entries >= p.maxEntries || this.losses >= p.maxLosses || this.bar - this.lastExitBar < p.cooldown) return { kind: 'none' };
     const n = this.closes.length;
-    let setup: 'dip' | 'trend' | null = null;
-    if (p.dipOn && n >= 30) {
+    let setup: 'dip' | 'trend' | 'ride' | null = null;
+    if (p.rideOn && !this.rode && m <= p.rideBars && n >= 10 && this.fast !== null) {
+      if (close >= this.first * (1 + p.rideUp) && close > this.fast && close > prev) setup = 'ride';
+    }
+    if (setup === null && p.dipOn && n >= 30) {
+      const dip = p.dip * (1 + p.dipStep * this.losses);
       const hi = this.maxOf(p.highBars, 0);
-      const lo = this.minOf(p.lowBars);
-      if (close <= hi * (1 - p.dip) && close >= lo * (1 + p.bounce) && close > prev && lo <= hi * (1 - p.dip - p.bounce * 0.5)) setup = 'dip';
+      const [lo, age] = this.minOf(p.lowBars);
+      if (close <= hi * (1 - dip) && close >= lo * (1 + p.bounce) && close > prev && lo <= hi * (1 - dip - p.bounce * 0.5) && age >= p.lowAge) setup = 'dip';
     }
     if (setup === null && p.trendOn && n >= p.trendMinBars && this.fast !== null && this.slow !== null) {
       const brk = this.maxOf(p.breakBars, 1);
-      if (close >= this.slow * (1 + p.trend) && this.fast > this.slow && close > brk && close > prev) setup = 'trend';
+      const back = this.closes[Math.max(0, n - 1 - p.trendLook)];
+      if (close >= this.slow * (1 + p.trend) && this.fast > this.slow && close > brk && close > prev && close >= back * (1 + p.trendRet)) setup = 'trend';
     }
     if (setup === null) return { kind: 'none' };
+    if (setup === 'ride') this.rode = true;
     this.setup = setup;
     this.entries++;
     this.peak = close;
@@ -204,6 +259,6 @@ export class TurnRider {
     this.slicesLeft = p.slices;
     const want = cashUsd / this.slicesLeft;
     this.slicesLeft--;
-    return { kind: 'buy', usd: Math.min(want, sliceCap, cashUsd), tag: setup === 'dip' ? 'd' : 't' };
+    return { kind: 'buy', usd: Math.min(want, sliceCap, cashUsd), tag: setup[0] };
   }
 }
