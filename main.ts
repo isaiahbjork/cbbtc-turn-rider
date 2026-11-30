@@ -24,8 +24,8 @@ await runBars({
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined) return []; // no bar this minute: wait
     const close = Number(bar.c) / priceScale;
-    const depth = state.depthAt(SYMBOL);
-    const depthUsd = depth === null ? 0 : Number(depth[0]) / 1e6;
+    // the latest close's pool depth (USDC raw units): the best guess at the next open's
+    const depthUsd = bar.c_depth.length > 0 ? Number(bar.c_depth[0]) / 1e6 : 0;
     const held = state.positions.get(SYMBOL);
     const heldQ = held === undefined ? 0n : held.qty;
     const heldUsd = Number(state.value(SYMBOL, heldQ)) / toUsd;
